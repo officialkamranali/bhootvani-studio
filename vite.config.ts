@@ -6,7 +6,11 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
+    export default defineConfig(() => {
+  return {
+    base: '/bhootvani-studio/',
     plugins: [
+```[span_0](start_span)[span_0](end_span)
       react(),
       tailwindcss(),
       // Copies src/assets into dist/ so root-relative URLs like
