@@ -1,0 +1,6 @@
+{
+  "name": "BhootVani Studio",
+  "description": "Mobile-first Hindi and Hinglish horror character voice studio powered by Gemini TTS audio generation.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
