@@ -6,7 +6,6 @@ import {
   Mic,
   Pause,
   Play,
-  Square,
   Upload,
 } from "lucide-react";
 import {
@@ -28,6 +27,7 @@ import {
 } from "../lib/audioEditEngine";
 import { formatDuration, triggerAudioDownload } from "../lib/audioEffects";
 import { WaveformEditor } from "./WaveformEditor";
+import { TeleprompterBox } from "./TeleprompterBox";
 
 const DEFAULT_SETTINGS = NARRATOR_PRESETS[1].settings; // Deep Horror Storyteller
 
@@ -93,6 +93,7 @@ export function MyVoiceStudio() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const editorSectionRef = useRef<HTMLElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
@@ -314,7 +315,7 @@ export function MyVoiceStudio() {
     }, 2400);
   };
 
-  const loadBlob = async (blob: Blob, label: string) => {
+  const loadBlob = async (blob: Blob, label: string, scrollToEditor = false) => {
     stopPlayback(true);
     setErrorMessage(null);
     setEditNotice(null);
@@ -324,6 +325,14 @@ export function MyVoiceStudio() {
       setAudioBuffer(decoded);
       setUndoStack([]);
       setSourceName(label);
+      if (scrollToEditor) {
+        requestAnimationFrame(() => {
+          editorSectionRef.current?.scrollIntoView({
+            behavior: "smooth",
+            block: "start",
+          });
+        });
+      }
     } catch {
       setErrorMessage(
         "Could not decode this audio file. Please try a standard .mp3, .wav, or .m4a recording.",
@@ -379,6 +388,7 @@ export function MyVoiceStudio() {
           await loadBlob(
             recordedBlob,
             `mic_narration_${new Date().toISOString().slice(11, 19).replace(/:/g, "-")}`,
+            true,
           );
         }
       };
@@ -555,8 +565,14 @@ export function MyVoiceStudio() {
             className="hidden"
           />
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            {!isRecording ? (
+          <TeleprompterBox
+            isRecording={isRecording}
+            recordingSeconds={recordingSeconds}
+            onStopRecording={handleStopRecording}
+          />
+
+          {!isRecording && (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <button
                 type="button"
                 onClick={handleStartRecording}
@@ -566,36 +582,24 @@ export function MyVoiceStudio() {
                 <Mic className="h-5 w-5" />
                 <span>Record From Mic</span>
               </button>
-            ) : (
+
               <button
                 type="button"
-                onClick={handleStopRecording}
-                className="flex min-h-[60px] items-center justify-center gap-2.5 rounded-2xl bg-[#2a1415] px-5 text-sm font-semibold text-[#f7f1ec] ring-2 ring-[#d4444a] transition-colors hover:bg-[#38191a]"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={isLoadingFile}
+                className="flex min-h-[60px] items-center justify-center gap-2.5 rounded-2xl border border-[#322727] bg-[#141010] px-5 text-sm font-semibold text-[#f1ebe5] transition-colors hover:border-[#d49142]/70 hover:bg-[#1c1616] active:scale-[0.985] disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#d49142]"
               >
-                <span className="h-2.5 w-2.5 rounded-full bg-[#ef5350] animate-pulse" />
-                <Square className="h-4 w-4 fill-current" />
-                <span className="font-mono tabular-nums">
-                  Stop ({formatDuration(recordingSeconds)})
+                {isLoadingFile ? (
+                  <Loader2 className="h-5 w-5 animate-spin text-[#d49142]" />
+                ) : (
+                  <Upload className="h-5 w-5 text-[#d49142]" />
+                )}
+                <span>
+                  {isLoadingFile ? "Decoding..." : "Upload Audio (.mp3 / .wav / .m4a)"}
                 </span>
               </button>
-            )}
-
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={isRecording || isLoadingFile}
-              className="flex min-h-[60px] items-center justify-center gap-2.5 rounded-2xl border border-[#322727] bg-[#141010] px-5 text-sm font-semibold text-[#f1ebe5] transition-colors hover:border-[#d49142]/70 hover:bg-[#1c1616] active:scale-[0.985] disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#d49142]"
-            >
-              {isLoadingFile ? (
-                <Loader2 className="h-5 w-5 animate-spin text-[#d49142]" />
-              ) : (
-                <Upload className="h-5 w-5 text-[#d49142]" />
-              )}
-              <span>
-                {isLoadingFile ? "Decoding..." : "Upload Audio (.mp3 / .wav / .m4a)"}
-              </span>
-            </button>
-          </div>
+            </div>
+          )}
 
           {audioBuffer && (
             <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-[#a69a92]">
@@ -632,7 +636,10 @@ export function MyVoiceStudio() {
 
         {/* 02. Interactive Audio Trim & Cut Tool */}
         {audioBuffer && (
-          <section className="border-t border-[#221a1a] pt-7">
+          <section
+            ref={editorSectionRef}
+            className="scroll-mt-20 border-t border-[#221a1a] pt-7"
+          >
             <div className="mb-3.5 flex items-baseline justify-between gap-3">
               <h2 className="text-base font-semibold text-[#f1ebe5]">
                 02. Trim &amp; Cut Audio

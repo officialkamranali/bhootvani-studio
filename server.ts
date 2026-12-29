@@ -35,7 +35,16 @@ const MAX_DIALOGUE_CHARS = 1800;
 const MAX_INSTRUCTION_CHARS = 300;
 const MAX_CUSTOM_TONE_CHARS = 450;
 
-function convertHorrorCuesForTts(rawText: string): {
+const PRIMARY_TTS_MODEL = "gemini-3.8-flash-tts";
+const FALLBACK_TTS_MODEL = "gemini-3.8-flash-lite-tts";
+
+// Track upstream cooldowns in memory so exhausted models are skipped without wasting requests.
+const modelCooldownUntil = new Map<string, number>();
+
+function convertHorrorCuesForTts(
+  rawText: string,
+  allowInlineTags: boolean,
+): {
   processedText: string;
   activeCueHints: string[];
 } {
@@ -46,12 +55,61 @@ function convertHorrorCuesForTts(rawText: string): {
     if (processedText.toLowerCase().includes(cue.tag.toLowerCase())) {
       activeCueHints.push(cue.directionHint);
       const escaped = cue.tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      processedText = processedText.replace(new RegExp(escaped, "gi"), ` ${cue.ttsToken} `);
+      const replacement = allowInlineTags
+        ? ` ${cue.ttsToken} `
+        : cue.ttsToken.includes("...")
+          ? " ... ... "
+          : " ... ";
+      processedText = processedText.replace(new RegExp(escaped, "gi"), replacement);
     }
   }
 
   processedText = processedText.replace(/\s{2,}/g, " ").trim();
   return { processedText, activeCueHints };
+}
+
+function getErrorInfo(error: unknown): { status: number; message: string } {
+  const errObj = (error ?? {}) as {
+    status?: number;
+    code?: number | string;
+    message?: string;
+    error?: { status?: string; code?: number; message?: string };
+  };
+  return {
+    status: Number(errObj.status ?? errObj.error?.code ?? 0),
+    message: String(errObj.message ?? errObj.error?.message ?? "Unknown error"),
+  };
+}
+
+function isRateLimitError(error: unknown): boolean {
+  const { status, message } = getErrorInfo(error);
+  const lower = message.toLowerCase();
+  return (
+    status === 429 ||
+    lower.includes("resource_exhausted") ||
+    lower.includes("rate limit") ||
+    lower.includes("quota") ||
+    lower.includes("too many requests")
+  );
+}
+
+function parseRetryDelayMs(message: string): number | null {
+  const match = message.match(/retry in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?/i);
+  if (!match) return null;
+  const hours = Number(match[1] ?? 0);
+  const mins = Number(match[2] ?? 0);
+  const secs = Number(match[3] ?? 0);
+  const totalSec = hours * 3600 + mins * 60 + secs;
+  return totalSec > 0 ? Math.ceil(totalSec * 1000) : null;
+}
+
+function formatWaitDuration(ms: number): string {
+  const totalSec = Math.max(1, Math.ceil(ms / 1000));
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  if (hours > 0) return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  if (mins > 0) return `${mins}m`;
+  return `${totalSec}s`;
 }
 
 function classifyGeminiError(error: unknown): {
@@ -60,29 +118,31 @@ function classifyGeminiError(error: unknown): {
   message: string;
   retryAfterSeconds?: number;
 } {
-  const errObj = (error ?? {}) as {
-    status?: number;
-    code?: number | string;
-    message?: string;
-    error?: { status?: string; code?: number; message?: string };
-  };
-
-  const rawMessage = String(errObj.message ?? errObj.error?.message ?? "Unknown error");
-  const statusVal = Number(errObj.status ?? errObj.error?.code ?? 0);
+  const { status: statusVal, message: rawMessage } = getErrorInfo(error);
   const lower = rawMessage.toLowerCase();
 
-  if (
-    statusVal === 429 ||
-    lower.includes("resource_exhausted") ||
-    lower.includes("rate limit") ||
-    lower.includes("quota") ||
-    lower.includes("too many requests")
-  ) {
+  if (isRateLimitError(error)) {
+    const retryMs = parseRetryDelayMs(rawMessage);
+    const isDaily =
+      lower.includes("per day") ||
+      lower.includes("rpd") ||
+      (retryMs !== null && retryMs > 120_000);
+
+    if (isDaily) {
+      const waitLabel = retryMs ? ` (${formatWaitDuration(retryMs)} remaining)` : "";
+      return {
+        status: 429,
+        code: "DAILY_LIMIT",
+        message: `Free-tier daily AI voice limit reached${waitLabel}. Upgrade your API key tier for higher limits, or use My Voice Studio locally with zero limits.`,
+      };
+    }
+
+    const waitSeconds = retryMs ? Math.min(60, Math.max(5, Math.ceil(retryMs / 1000))) : 15;
     return {
       status: 429,
       code: "RATE_LIMIT",
       message: "Limit reached, please wait a few seconds and try again.",
-      retryAfterSeconds: 15,
+      retryAfterSeconds: waitSeconds,
     };
   }
 
@@ -197,58 +257,101 @@ app.post("/api/generate-voice", async (req: Request, res: Response) => {
       filename = `${slugifyCharacterName(cleanName)}_${emotion.id}_${padded}.wav`;
     }
 
-    const { processedText, activeCueHints } = convertHorrorCuesForTts(rawDialogue);
+    const now = Date.now();
+    const candidates = [PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL].filter(
+      (model) => (modelCooldownUntil.get(model) ?? 0) <= now,
+    );
+    // If both appear in cooldown, still attempt fallback model once in case quota reset or key changed.
+    const modelsToTry =
+      candidates.length > 0 ? candidates : [FALLBACK_TTS_MODEL, PRIMARY_TTS_MODEL];
 
-    const styleParts = [
-      "Language & Diction: Authentic, natural Hindi / Hinglish (hi-IN) cinema-grade horror voice acting. Never sound flat, hurried, or like a text reader.",
-      `Character Acting Profile: ${voiceDirection}`,
-      `Emotion & Micro-Expressions: ${emotion.direction}`,
-      `Speed & Pacing: ${pacing.direction}`,
-      "Natural Punctuation & Breath Pacing: Treat ellipses (...) as real, lingering dramatic silent pauses filled with tension. Treat commas (,) as short natural breaths or micro-hesitations. Deliver exclamation marks (!) with genuine vocal energy, urgency, fear, or intensity rather than flat reading. Maintain organic human breath sounds and realistic emotional weight throughout.",
-    ];
+    let audio: { data?: string; mime_type?: string } | undefined;
+    let lastError: unknown;
 
-    if (activeCueHints.length > 0) {
-      styleParts.push(
-        `Vocal Sound Cues: Perform these non-verbal sound cues authentically right where their angle-bracket tokens appear (never speak tag names aloud): ${activeCueHints.join(", ")}.`,
+    for (const model of modelsToTry) {
+      const allowInlineTags = model === PRIMARY_TTS_MODEL;
+      const { processedText, activeCueHints } = convertHorrorCuesForTts(
+        rawDialogue,
+        allowInlineTags,
       );
-    }
 
-    if (customInstruction) {
-      styleParts.push(`Additional creator direction: ${customInstruction}`);
-    }
+      const styleParts = [
+        "Language & Diction: Authentic, natural Hindi / Hinglish (hi-IN) cinema-grade horror voice acting. Never sound flat, hurried, or like a text reader.",
+        `Character Acting Profile: ${voiceDirection}`,
+        `Emotion & Micro-Expressions: ${emotion.direction}`,
+        `Speed & Pacing: ${pacing.direction}`,
+        "Natural Punctuation & Breath Pacing: Treat ellipses (...) as real, lingering dramatic silent pauses filled with tension. Treat commas (,) as short natural breaths or micro-hesitations. Deliver exclamation marks (!) with genuine vocal energy, urgency, fear, or intensity rather than flat reading. Maintain organic human breath sounds and realistic emotional weight throughout.",
+      ];
 
-    styleParts.push("Only perform the spoken dialogue and expressive vocal cues—no intro, narrator notes, or commentary.");
+      if (activeCueHints.length > 0) {
+        styleParts.push(
+          allowInlineTags
+            ? `Vocal Sound Cues: Perform these non-verbal sound cues authentically right where their angle-bracket tokens appear (never speak tag names aloud): ${activeCueHints.join(", ")}.`
+            : `Vocal Emotion Cues: Expressively convey these moods and pauses where ellipsis pauses appear (never speak cue names aloud): ${activeCueHints.join(", ")}.`,
+        );
+      }
 
-    const styleDirective = styleParts.join(" ");
+      if (customInstruction) {
+        styleParts.push(`Additional creator direction: ${customInstruction}`);
+      }
 
-    const interaction = await audioAi.interactions.create({
-      model: "gemini-3.8-flash-tts",
-      input: [
-        {
-          type: "text",
-          text: processedText,
-          annotations: [
+      styleParts.push(
+        "Only perform the spoken dialogue and expressive vocal cues—no intro, narrator notes, or commentary.",
+      );
+
+      const styleDirective = styleParts.join(" ");
+
+      try {
+        const interaction = await audioAi.interactions.create({
+          model,
+          input: [
             {
-              type: "speech_metadata",
-              style: styleDirective,
+              type: "text",
+              text: processedText,
+              annotations: [
+                {
+                  type: "speech_metadata",
+                  style: styleDirective,
+                },
+              ],
             },
           ],
-        },
-      ],
-      response_format: { type: "audio" },
-      generation_config: {
-        speech_config: [
-          {
-            language: "hi-IN",
-            voice: voiceName,
+          response_format: { type: "audio" },
+          generation_config: {
+            speech_config: [
+              {
+                language: "hi-IN",
+                voice: voiceName,
+              },
+            ],
           },
-        ],
-      },
-      store: false,
-    });
+          store: false,
+        });
 
-    const audio = interaction.output_audio;
+        audio = interaction.output_audio;
+        if (audio?.data) {
+          break;
+        }
+      } catch (err) {
+        lastError = err;
+        if (isRateLimitError(err)) {
+          const { message } = getErrorInfo(err);
+          const retryMs = parseRetryDelayMs(message);
+          const cooldownMs = retryMs ?? (message.toLowerCase().includes("per day") ? 3600_000 : 60_000);
+          modelCooldownUntil.set(model, Date.now() + cooldownMs);
+          console.warn(
+            `TTS model ${model} hit rate limit; cooling down for ${formatWaitDuration(cooldownMs)} and trying fallback.`,
+          );
+          continue;
+        }
+        throw err;
+      }
+    }
+
     if (!audio?.data) {
+      if (lastError) {
+        throw lastError;
+      }
       res.status(502).json({
         code: "EMPTY_AUDIO",
         message: "The voice model returned no audio for this take. Try adjusting your text and generate again.",

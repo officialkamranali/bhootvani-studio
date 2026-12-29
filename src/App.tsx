@@ -304,8 +304,10 @@ export default function App() {
       };
 
       if (!response.ok || !payload.audioBase64) {
-        if (response.status === 429 || payload.code === "RATE_LIMIT") {
+        if (payload.code === "RATE_LIMIT") {
           setCooldownSeconds(payload.retryAfterSeconds ?? 15);
+        } else if (typeof payload.retryAfterSeconds === "number" && payload.retryAfterSeconds > 0) {
+          setCooldownSeconds(payload.retryAfterSeconds);
         }
         setErrorMessage(
           payload.message || "Limit reached, please wait a few seconds and try again.",
