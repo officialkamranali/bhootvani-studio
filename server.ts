@@ -5,14 +5,14 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { GoogleGenAI } from "@google/genai";
 import {
-  HORROR_CUES,
-  formatTakeFilename,
-  getBaseVoiceOption,
-  getCharacterById,
-  getEmotionById,
-  getPacingById,
-  slugifyCharacterName,
-} from "./src/shared/studioData.ts";
+  FALLBACK_TTS_MODEL,
+  MAX_DIALOGUE_CHARS,
+  MAX_SCENE_CHARS,
+  PRIMARY_TTS_MODEL,
+  buildSceneBatchTtsRequest,
+  buildSingleTtsRequest,
+  type TtsRequestPayload,
+} from "./src/shared/ttsPayload.ts";
 import type { Request, Response } from "express";
 
 dotenv.config();
@@ -31,42 +31,8 @@ const audioAi = new GoogleGenAI({
   },
 });
 
-const MAX_DIALOGUE_CHARS = 1800;
-const MAX_INSTRUCTION_CHARS = 300;
-const MAX_CUSTOM_TONE_CHARS = 450;
-
-const PRIMARY_TTS_MODEL = "gemini-3.8-flash-tts";
-const FALLBACK_TTS_MODEL = "gemini-3.8-flash-lite-tts";
-
 // Track upstream cooldowns in memory so exhausted models are skipped without wasting requests.
 const modelCooldownUntil = new Map<string, number>();
-
-function convertHorrorCuesForTts(
-  rawText: string,
-  allowInlineTags: boolean,
-): {
-  processedText: string;
-  activeCueHints: string[];
-} {
-  let processedText = rawText.trim();
-  const activeCueHints: string[] = [];
-
-  for (const cue of HORROR_CUES) {
-    if (processedText.toLowerCase().includes(cue.tag.toLowerCase())) {
-      activeCueHints.push(cue.directionHint);
-      const escaped = cue.tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const replacement = allowInlineTags
-        ? ` ${cue.ttsToken} `
-        : cue.ttsToken.includes("...")
-          ? " ... ... "
-          : " ... ";
-      processedText = processedText.replace(new RegExp(escaped, "gi"), replacement);
-    }
-  }
-
-  processedText = processedText.replace(/\s{2,}/g, " ").trim();
-  return { processedText, activeCueHints };
-}
 
 function getErrorInfo(error: unknown): { status: number; message: string } {
   const errObj = (error ?? {}) as {
@@ -129,19 +95,20 @@ function classifyGeminiError(error: unknown): {
       (retryMs !== null && retryMs > 120_000);
 
     if (isDaily) {
-      const waitLabel = retryMs ? ` (${formatWaitDuration(retryMs)} remaining)` : "";
       return {
         status: 429,
         code: "DAILY_LIMIT",
-        message: `Free-tier daily AI voice limit reached${waitLabel}. Upgrade your API key tier for higher limits, or use My Voice Studio locally with zero limits.`,
+        message:
+          "Quota limit reached (429). Please wait a minute, switch to another free Gemini API key in Settings, or use My Voice Studio locally with zero limits.",
       };
     }
 
-    const waitSeconds = retryMs ? Math.min(60, Math.max(5, Math.ceil(retryMs / 1000))) : 15;
+    const waitSeconds = retryMs ? Math.min(60, Math.max(10, Math.ceil(retryMs / 1000))) : 20;
     return {
       status: 429,
       code: "RATE_LIMIT",
-      message: "Limit reached, please wait a few seconds and try again.",
+      message:
+        "Quota limit reached (429). Please wait a minute, switch to another free Gemini API key in Settings, or use My Voice Studio locally with zero limits.",
       retryAfterSeconds: waitSeconds,
     };
   }
@@ -155,7 +122,8 @@ function classifyGeminiError(error: unknown): {
     return {
       status: 403,
       code: "KEY_ERROR",
-      message: "API key unavailable or invalid. Please check Settings > Secrets and try again.",
+      message:
+        "API key unavailable or invalid. Open API Key Settings in the header to save your own Gemini API key, or check Settings > Secrets.",
     };
   }
 
@@ -163,7 +131,8 @@ function classifyGeminiError(error: unknown): {
     return {
       status: 400,
       code: "BAD_REQUEST",
-      message: "Could not process this script with the selected settings. Try shortening the dialogue slightly.",
+      message:
+        "Could not process this script with the selected settings. Try shortening the dialogue or checking character tags.",
     };
   }
 
@@ -187,148 +156,106 @@ app.use(express.json({ limit: "1mb" }));
 
 app.post("/api/generate-voice", async (req: Request, res: Response) => {
   try {
-    const body = (req.body ?? {}) as {
-      dialogue?: string;
-      characterId?: string;
-      emotionId?: string;
-      pacingId?: string;
-      customInstruction?: string;
-      takeNumber?: number;
-      customCharacter?: {
-        name?: string;
-        baseVoiceType?: string;
-        toneDescription?: string;
-      };
-    };
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(403).json({
+        code: "KEY_ERROR",
+        message:
+          "No server API key configured. Click the Gear / Key icon in the header to save your Gemini API key.",
+      });
+      return;
+    }
 
+    const body = (req.body ?? {}) as TtsRequestPayload;
+    const isScene = body.mode === "scene";
+    const maxChars = isScene ? MAX_SCENE_CHARS : MAX_DIALOGUE_CHARS;
     const rawDialogue = typeof body.dialogue === "string" ? body.dialogue.trim() : "";
+
     if (!rawDialogue) {
       res.status(400).json({
         code: "EMPTY_DIALOGUE",
-        message: "Please write a Hindi or Hinglish dialogue before generating.",
+        message: isScene
+          ? "Please paste a tagged scene script before generating."
+          : "Please write a Hindi or Hinglish dialogue before generating.",
       });
       return;
     }
 
-    if (rawDialogue.length > MAX_DIALOGUE_CHARS) {
+    if (rawDialogue.length > maxChars) {
       res.status(400).json({
         code: "DIALOGUE_TOO_LONG",
-        message: `Please keep each take under ${MAX_DIALOGUE_CHARS} characters for best audio quality.`,
+        message: `Please keep each ${isScene ? "scene" : "take"} under ${maxChars} characters for best audio quality.`,
       });
       return;
-    }
-
-    const presetCharacter = getCharacterById(String(body.characterId ?? "young_male"));
-    const emotion = getEmotionById(String(body.emotionId ?? "scared"));
-    const pacing = getPacingById(String(body.pacingId ?? "slow"));
-    const customInstruction =
-      typeof body.customInstruction === "string"
-        ? body.customInstruction.trim().slice(0, MAX_INSTRUCTION_CHARS)
-        : "";
-    const takeNumber =
-      Number.isFinite(body.takeNumber) && Number(body.takeNumber) > 0
-        ? Math.floor(Number(body.takeNumber))
-        : 1;
-
-    // Resolve voice profile from either a saved custom character or a built-in preset
-    const customChar = body.customCharacter;
-    const isCustom =
-      customChar &&
-      typeof customChar === "object" &&
-      typeof customChar.name === "string" &&
-      customChar.name.trim().length > 0;
-
-    let voiceName = presetCharacter.voiceName;
-    let voiceDirection = presetCharacter.voiceDirection;
-    let filename = formatTakeFilename(presetCharacter.id, emotion.id, takeNumber);
-
-    if (isCustom) {
-      const baseVoice = getBaseVoiceOption(String(customChar.baseVoiceType ?? "male"));
-      const cleanTone =
-        typeof customChar.toneDescription === "string"
-          ? customChar.toneDescription.trim().slice(0, MAX_CUSTOM_TONE_CHARS)
-          : "";
-      const cleanName = customChar.name!.trim().slice(0, 60);
-      voiceName = baseVoice.voiceName;
-      voiceDirection = cleanTone
-        ? `Act as custom character "${cleanName}". Base profile: ${baseVoice.baseDirection} Specific voice, tone, and accent direction: ${cleanTone}`
-        : `Act as custom character "${cleanName}". Base profile: ${baseVoice.baseDirection}`;
-      const padded = String(takeNumber).padStart(2, "0");
-      filename = `${slugifyCharacterName(cleanName)}_${emotion.id}_${padded}.wav`;
     }
 
     const now = Date.now();
     const candidates = [PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL].filter(
       (model) => (modelCooldownUntil.get(model) ?? 0) <= now,
     );
-    // If both appear in cooldown, still attempt fallback model once in case quota reset or key changed.
     const modelsToTry =
       candidates.length > 0 ? candidates : [FALLBACK_TTS_MODEL, PRIMARY_TTS_MODEL];
 
     let audio: { data?: string; mime_type?: string } | undefined;
+    let meta = {
+      filename: "bhootvani_take.wav",
+      characterId: String(body.characterId ?? "young_male"),
+      emotionId: String(body.emotionId ?? "scared"),
+      pacingId: String(body.pacingId ?? "slow"),
+      speakerCount: undefined as number | undefined,
+      lineCount: undefined as number | undefined,
+    };
     let lastError: unknown;
 
     for (const model of modelsToTry) {
-      const allowInlineTags = model === PRIMARY_TTS_MODEL;
-      const { processedText, activeCueHints } = convertHorrorCuesForTts(
-        rawDialogue,
-        allowInlineTags,
-      );
-
-      const styleParts = [
-        "Language & Diction: Authentic, natural Hindi / Hinglish (hi-IN) cinema-grade horror voice acting. Never sound flat, hurried, or like a text reader.",
-        `Character Acting Profile: ${voiceDirection}`,
-        `Emotion & Micro-Expressions: ${emotion.direction}`,
-        `Speed & Pacing: ${pacing.direction}`,
-        "Natural Punctuation & Breath Pacing: Treat ellipses (...) as real, lingering dramatic silent pauses filled with tension. Treat commas (,) as short natural breaths or micro-hesitations. Deliver exclamation marks (!) with genuine vocal energy, urgency, fear, or intensity rather than flat reading. Maintain organic human breath sounds and realistic emotional weight throughout.",
-      ];
-
-      if (activeCueHints.length > 0) {
-        styleParts.push(
-          allowInlineTags
-            ? `Vocal Sound Cues: Perform these non-verbal sound cues authentically right where their angle-bracket tokens appear (never speak tag names aloud): ${activeCueHints.join(", ")}.`
-            : `Vocal Emotion Cues: Expressively convey these moods and pauses where ellipsis pauses appear (never speak cue names aloud): ${activeCueHints.join(", ")}.`,
-        );
-      }
-
-      if (customInstruction) {
-        styleParts.push(`Additional creator direction: ${customInstruction}`);
-      }
-
-      styleParts.push(
-        "Only perform the spoken dialogue and expressive vocal cues—no intro, narrator notes, or commentary.",
-      );
-
-      const styleDirective = styleParts.join(" ");
-
       try {
-        const interaction = await audioAi.interactions.create({
-          model,
-          input: [
-            {
-              type: "text",
-              text: processedText,
-              annotations: [
-                {
-                  type: "speech_metadata",
-                  style: styleDirective,
-                },
-              ],
-            },
-          ],
-          response_format: { type: "audio" },
-          generation_config: {
-            speech_config: [
-              {
-                language: "hi-IN",
-                voice: voiceName,
-              },
-            ],
-          },
-          store: false,
-        });
+        if (isScene) {
+          const built = buildSceneBatchTtsRequest(body, model);
+          meta = {
+            filename: built.filename,
+            characterId: "scene_batch",
+            emotionId: built.emotionId,
+            pacingId: built.pacingId,
+            speakerCount: built.speakerCount,
+            lineCount: built.lineCount,
+          };
 
-        audio = interaction.output_audio;
+          const interaction = await audioAi.interactions.create({
+            model,
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            input: built.input as any,
+            response_format: { type: "audio" },
+            generation_config: {
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              speech_config: built.speech_config as any,
+            },
+            store: false,
+          });
+          audio = interaction.output_audio;
+        } else {
+          const built = buildSingleTtsRequest(body, model);
+          meta = {
+            filename: built.filename,
+            characterId: built.characterId,
+            emotionId: built.emotionId,
+            pacingId: built.pacingId,
+            speakerCount: undefined,
+            lineCount: undefined,
+          };
+
+          const interaction = await audioAi.interactions.create({
+            model,
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            input: built.input as any,
+            response_format: { type: "audio" },
+            generation_config: {
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              speech_config: built.speech_config as any,
+            },
+            store: false,
+          });
+          audio = interaction.output_audio;
+        }
+
         if (audio?.data) {
           break;
         }
@@ -337,7 +264,8 @@ app.post("/api/generate-voice", async (req: Request, res: Response) => {
         if (isRateLimitError(err)) {
           const { message } = getErrorInfo(err);
           const retryMs = parseRetryDelayMs(message);
-          const cooldownMs = retryMs ?? (message.toLowerCase().includes("per day") ? 3600_000 : 60_000);
+          const cooldownMs =
+            retryMs ?? (message.toLowerCase().includes("per day") ? 3600_000 : 60_000);
           modelCooldownUntil.set(model, Date.now() + cooldownMs);
           console.warn(
             `TTS model ${model} hit rate limit; cooling down for ${formatWaitDuration(cooldownMs)} and trying fallback.`,
@@ -354,7 +282,8 @@ app.post("/api/generate-voice", async (req: Request, res: Response) => {
       }
       res.status(502).json({
         code: "EMPTY_AUDIO",
-        message: "The voice model returned no audio for this take. Try adjusting your text and generate again.",
+        message:
+          "The voice model returned no audio for this take. Try adjusting your text and generate again.",
       });
       return;
     }
@@ -362,10 +291,12 @@ app.post("/api/generate-voice", async (req: Request, res: Response) => {
     res.json({
       audioBase64: audio.data,
       mimeType: audio.mime_type || "audio/wav",
-      filename,
-      characterId: isCustom ? String(body.characterId ?? "custom") : presetCharacter.id,
-      emotionId: emotion.id,
-      pacingId: pacing.id,
+      filename: meta.filename,
+      characterId: meta.characterId,
+      emotionId: meta.emotionId,
+      pacingId: meta.pacingId,
+      speakerCount: meta.speakerCount,
+      lineCount: meta.lineCount,
     });
   } catch (error) {
     console.error("TTS generation error:", error);
